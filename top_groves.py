@@ -3,19 +3,22 @@ import bmesh
 import math
 from mathutils import Vector
 
-target = bpy.data.objects.get("pineapple_design_top")
+target = (
+    bpy.data.objects.get("pineapple_top")
+    or bpy.data.objects.get("pineapple_design_top")
+)
 if target is None:
     obj = bpy.context.active_object
-    if obj is not None and obj.type == 'MESH':
+    if obj is not None and obj.type == 'MESH' and obj.name not in ("Cylinder", "Cylinder_CCW"):
         target = obj
     else:
-        raise RuntimeError("Target mesh object 'pineapple_design_top' not found")
+        raise RuntimeError("Target mesh object ('pineapple_top' or 'pineapple_design_top') not found")
 
 # Clear existing modifiers so ray-casting samples the un-grooved base mesh
 target.modifiers.clear()
 bpy.context.view_layer.update()
 
-# 1. Calculate world-space bounding box, center axis, and top fillet Z bounds
+# 1. Calculate world-space bounding box, center axis, and curved top fillet Z bounds
 world_pts = [target.matrix_world @ v.co for v in target.data.vertices]
 min_x, max_x = min(p.x for p in world_pts), max(p.x for p in world_pts)
 min_y, max_y = min(p.y for p in world_pts), max(p.y for p in world_pts)
@@ -24,26 +27,41 @@ max_z = max(p.z for p in world_pts)
 cx = 0.5 * (min_x + max_x)
 cy = 0.5 * (min_y + max_y)
 max_rad = 0.5 * max(max_x - min_x, max_y - min_y)
-
 outer_r_global = max(math.hypot(p.x - cx, p.y - cy) for p in world_pts)
-z_flange = min(
-    p.z for p in world_pts
-    if math.hypot(p.x - cx, p.y - cy) > 0.98 * outer_r_global
-)
-z_top = max_z
-fillet_h = max(z_top - z_flange, 1e-3)
-
-# 2. Groove dimensions (matching pineapple_holes.blend: 8 CW + 8 CCW, ~2.0 mm deep, ~4.4 mm wide)
-num_strands = 8                    # 8 clockwise + 8 counter-clockwise spirals
-total_twist = math.radians(45.0)   # 45-degree twist across fillet to match ~45-deg diamond pitch
-groove_depth = 2.0                 # Inward V-groove cut depth (mm)
-groove_width = 4.4                 # Surface width of each V-groove (mm)
-phi_start = math.radians(0.0)      # Start at bottom edge of the top fillet
-phi_end = math.radians(70.0)       # Stop cleanly on upper fillet before flat top rim
-steps = 48
 
 inv_mat = target.matrix_world.inverted()
 norm_mat = inv_mat.transposed().to_3x3()
+
+# Locate where the curved top fillet starts (above any vertical flange collar/plug)
+fillet_min_zs = []
+for poly in target.data.polygons:
+    center_w = target.matrix_world @ poly.center
+    r = math.hypot(center_w.x - cx, center_w.y - cy)
+    if r > 0.5 * outer_r_global:
+        n_w = (norm_mat @ poly.normal).normalized()
+        nr = ((center_w.x - cx) * n_w.x + (center_w.y - cy) * n_w.y) / r if r > 1e-5 else 0.0
+        if nr > 0.2 and n_w.z > 0.005:
+            poly_min_z = min(
+                (target.matrix_world @ target.data.vertices[vi].co).z
+                for vi in poly.vertices
+            )
+            fillet_min_zs.append(poly_min_z)
+
+if not fillet_min_zs:
+    raise RuntimeError("Could not detect curved top fillet surface on target mesh")
+
+z_fillet = min(fillet_min_zs)
+z_top = max_z
+fillet_h = max(z_top - z_fillet, 1e-3)
+
+# 2. Groove dimensions (matching pineapple_holes.blend proportions, confined to top fillet)
+num_strands = 8                          # 8 clockwise + 8 counter-clockwise spirals
+total_twist = math.radians(45.0)         # 45-deg twist closes 8-strand diamond lattice across fillet
+groove_depth = outer_r_global * 0.0409   # Inward V-groove cut depth (~1.62 mm)
+groove_width = outer_r_global * 0.09     # Surface width of each V-groove (~3.56 mm)
+phi_start = math.radians(2.0)            # Start just inside the curved fillet base
+phi_end = math.radians(78.0)             # Stop cleanly on upper fillet before flat top rim
+steps = 48
 
 
 def raycast_fillet(theta, phi):
@@ -65,7 +83,7 @@ def raycast_fillet(theta, phi):
     else:
         r_top = max_rad * 0.5
 
-    pivot_w = Vector((cx, cy, z_flange)) + u_rad * r_top
+    pivot_w = Vector((cx, cy, z_fillet)) + u_rad * r_top
     ray_dir_in_w = -(u_rad * math.cos(phi) + Vector((0.0, 0.0, math.sin(phi)))).normalized()
     ray_start_w = pivot_w - ray_dir_in_w * (max_rad * 2.0)
 
@@ -81,8 +99,11 @@ def raycast_fillet(theta, phi):
     return None, None
 
 
-def top_taper(t, edge_top=0.18):
-    """Smoothly taper groove depth/width to zero near the upper fillet boundary."""
+def fillet_taper(t, edge_bot=0.08, edge_top=0.10):
+    """Smoothly taper groove depth/width at both fillet boundaries."""
+    if t < edge_bot:
+        u = t / edge_bot
+        return 0.5 - 0.5 * math.cos(math.pi * u)
     if t > 1.0 - edge_top:
         u = (1.0 - t) / edge_top
         return 0.5 - 0.5 * math.cos(math.pi * u)
@@ -96,22 +117,13 @@ def build_cutter_obj(obj_name, mesh_name, direction):
         theta0 = (2.0 * math.pi * s) / num_strands
         samples = []
 
-        # Start slightly below z_flange (strictly outside the plug stem) to exit the bottom rim cleanly
-        for i in range(-1, steps + 1):
+        for i in range(steps + 1):
             t = i / steps
             phi = phi_start + t * (phi_end - phi_start)
             theta = theta0 + direction * (t - 0.5) * total_twist
-
-            if i < 0:
-                s0, _ = raycast_fillet(theta, math.radians(0.5))
-                if s0 is not None:
-                    surf_w = s0 + Vector((0.0, 0.0, -0.8))
-                    n_w = Vector((math.cos(theta), math.sin(theta), 0.0))
-                    samples.append((0.0, surf_w, n_w))
-            else:
-                surf_w, n_w = raycast_fillet(theta, max(math.radians(0.5), phi))
-                if surf_w is not None:
-                    samples.append((t, surf_w, n_w))
+            surf_w, n_w = raycast_fillet(theta, phi)
+            if surf_w is not None:
+                samples.append((t, surf_w, n_w))
 
         if len(samples) < 2:
             continue
@@ -128,7 +140,7 @@ def build_cutter_obj(obj_name, mesh_name, direction):
             u_n = (n_w - u_tan * n_w.dot(u_tan)).normalized()
             u_lat = u_tan.cross(u_n).normalized()
 
-            scale_f = max(0.02, top_taper(t))
+            scale_f = max(0.02, fillet_taper(t))
             d = groove_depth * scale_f
             w = groove_width * scale_f
 
